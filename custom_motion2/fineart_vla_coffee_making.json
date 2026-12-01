@@ -23,6 +23,14 @@
                     640
                 ]
             },
+            "observation.images.cam_torso": {
+                "type": "VISUAL",
+                "shape": [
+                    3,
+                    400,
+                    640
+                ]
+            },
             "observation.images.cam_left_wrist": {
                 "type": "VISUAL",
                 "shape": [

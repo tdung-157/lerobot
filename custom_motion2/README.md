@@ -22,6 +22,10 @@ Fine-tunes LeRobot's FineART-VLA (π0.5 + language head + FAST action tokens) on
   own `config.json` with the overrides below, so the FAST token layout (`fast_skip_tokens=128`,
   `max_action_tokens=384`), `tokenizer_max_length=128`, `flow_num_repeats=1` etc. match the weights.
 - `sbatch_train.sh`: the Slurm launcher (`SMOKE=1`, `RESUME=1`, `DATASET_ROOT=...`).
+- `fineart_vla_coffee_making.json` + `sbatch_train_coffee.sh`: the coffee-making run (Motion2 `m2v6_coffee_making_3_clean_labeled_fineart`).
+  The launcher pins `worker-0` with 4 GPUs (FSDP2 over all 4, `parallelism.dp_shard=-1`), batch 8/GPU -> global 32,
+  100k steps. Unlike fold-clothes, the coffee config feeds the chest camera as a fourth input
+  (`observation.images.cam_torso`, the raw `chest` topic) alongside `cam_head` and the two wrist cams.
 
 ## Dataset metadata edits (already applied to the local copy)
 
