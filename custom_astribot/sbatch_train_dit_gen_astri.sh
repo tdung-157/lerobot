@@ -14,10 +14,15 @@
 # language prompt per subtask (task_index = subtask_index, see relabel_tasks_from_subtasks.py).
 #
 #   worker-4, 2x H100, 15 CPUs and 8 GB per CPU per GPU (cluster rule). DDP via torchrun, bf16 autocast,
-#   160 per GPU -> global batch 320. Absolute joint actions; chunk steps past the current subtask's end
-#   hold its last action (--policy.hold_after_subtask_end). Images squashed to 240x240, random 224 crop,
-#   colour augmentation on the GPU (real-robot target). 100k steps, held-out eval on the last 5% of
-#   episodes every 2k steps, a checkpoint every 5k (newest 3 kept).
+#   80 per GPU x 2 GPUs x 2 accumulated micro-batches -> 320 samples per optimizer update (160 per GPU
+#   in one pass runs out of memory in CLIP: 160 x 6 images). Absolute joint actions; chunk steps past the
+#   current subtask's end hold its last action (--policy.hold_after_subtask_end). Images squashed to
+#   240x240, random 224 crop, colour augmentation on the GPU (real-robot target).
+#
+#   lerobot-train counts `steps` (and save/eval/log frequencies and the LR schedule, warmup included) in
+#   MICRO-batches, so with GRAD_ACCUM=2 every count below is doubled: 200k steps = 100k optimizer updates,
+#   warmup 2k = 1k updates, a checkpoint every 10k = 5k updates (newest 3 kept), held-out eval on the last
+#   5% of episodes every 4k = 2k updates.
 #
 # Every file the job writes lands under $DATA_HOME=/mnt/data/dungnt232_1, never in $HOME.
 #
@@ -27,7 +32,8 @@
 #   sbatch custom_astribot/sbatch_train_dit_gen_astri.sh           # the real run
 #   RESUME=1 sbatch custom_astribot/sbatch_train_dit_gen_astri.sh  # continue from checkpoints/last
 #
-# Env knobs: DATASET_ROOT, OUTPUT_DIR, BATCH_PER_GPU (default 160). Extra args pass through to lerobot-train.
+# Env knobs: DATASET_ROOT, OUTPUT_DIR, BATCH_PER_GPU (default 80), GRAD_ACCUM (default 2).
+# Extra args pass through to lerobot-train.
 
 set -euo pipefail
 
@@ -35,7 +41,8 @@ DATA_HOME=/mnt/data/dungnt232_1
 cd "${SLURM_SUBMIT_DIR:-$DATA_HOME/repos/lerobot}"
 
 DATASET_ROOT="${DATASET_ROOT:-$DATA_HOME/data/gen_astri_serv_data}"
-BATCH_PER_GPU="${BATCH_PER_GPU:-160}"
+BATCH_PER_GPU="${BATCH_PER_GPU:-80}"
+GRAD_ACCUM="${GRAD_ACCUM:-2}"
 SMOKE="${SMOKE:-0}"
 RESUME="${RESUME:-0}"
 RUN_NAME=dit_gen_astri_serving
@@ -81,9 +88,11 @@ PORT=$(( 29500 + ${SLURM_JOB_ID:-0} % 1000 ))
 
 # Smoke: a few steps, every save/eval path exercised once.
 if [[ "$SMOKE" == "1" ]]; then
-  STEPS=30; LOG_FREQ=1; SAVE_FREQ=30; EVAL_STEPS=15; MAX_EVAL=640
+  STEPS=40; LOG_FREQ=2; SAVE_FREQ=40; EVAL_STEPS=20; MAX_EVAL=640; WARMUP=10
 else
-  STEPS=100000; LOG_FREQ=100; SAVE_FREQ=5000; EVAL_STEPS=2000; MAX_EVAL=3200
+  # Micro-batch counts (see header): x GRAD_ACCUM of the optimizer-update counts.
+  STEPS=$((100000 * GRAD_ACCUM)); LOG_FREQ=$((100 * GRAD_ACCUM)); SAVE_FREQ=$((5000 * GRAD_ACCUM))
+  EVAL_STEPS=$((2000 * GRAD_ACCUM)); MAX_EVAL=3200; WARMUP=$((1000 * GRAD_ACCUM))
 fi
 
 ARGS=()
@@ -110,8 +119,9 @@ else
     --policy.image_resize_shape="[240,240]"
     --policy.image_crop_shape="[224,224]"
     --policy.hold_after_subtask_end=true
-    --policy.scheduler_warmup_steps=1000
+    --policy.scheduler_warmup_steps="$WARMUP"
     --accelerator.mixed_precision=bf16
+    --accelerator.gradient_accumulation.steps="$GRAD_ACCUM"
     --batch_size="$BATCH_PER_GPU"
     --steps="$STEPS"
     --log_freq="$LOG_FREQ"
@@ -128,7 +138,7 @@ ARGS+=(--num_workers="$NUM_WORKERS")
 
 echo "[train] $(hostname) $(date -Is) cwd=$PWD commit=$(git rev-parse --short HEAD)"
 echo "[train] dataset=$DATASET_ROOT ($NTASKS tasks) output=$OUTPUT_DIR smoke=$SMOKE resume=$RESUME"
-echo "[train] gpus=$NGPU batch/gpu=$BATCH_PER_GPU (global $((BATCH_PER_GPU * NGPU))) workers/rank=$NUM_WORKERS port=$PORT"
+echo "[train] gpus=$NGPU batch/gpu=$BATCH_PER_GPU accum=$GRAD_ACCUM (per update $((BATCH_PER_GPU * NGPU * GRAD_ACCUM))) steps=$STEPS workers/rank=$NUM_WORKERS port=$PORT"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
 
 uv run --no-sync -- torchrun \
