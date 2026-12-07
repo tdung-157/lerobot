@@ -14,13 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pyarrow.parquet as pq
 import torch
 from torch import Tensor
 
-from lerobot.lerobot_types import RobotObservation
+from lerobot.configs import PipelineFeatureType, PolicyFeature
+from lerobot.lerobot_types import EnvTransition, RobotObservation, TransitionKey
 from lerobot.processor import (
     PolicyAction,
     PolicyProcessorPipeline,
@@ -29,6 +34,7 @@ from lerobot.processor import (
     make_default_policy_processor_steps,
     make_policy_processor_pipelines,
 )
+from lerobot.processor.pipeline import ProcessorStep
 from lerobot.utils.constants import OBS_LANGUAGE, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
 
 from .configuration_multi_task_dit import MultiTaskDiTConfig
@@ -91,6 +97,106 @@ class DedupTaskTokenizerProcessorStep(TokenizerProcessorStep):
         return new_observation
 
 
+def next_task_start_table(dataset_root: str | Path) -> np.ndarray:
+    """For every global frame ``index``: the global index of the first frame of the NEXT task in the same episode.
+
+    ``-1`` where the frame's task runs to the end of its episode (episode ends are already padded by the
+    dataset repeating the last frame) and for indices the dataset does not have. Read from the
+    ``index`` / ``episode_index`` / ``task_index`` columns of ``data/*/*.parquet``.
+    """
+    files = sorted(Path(dataset_root).glob("data/*/*.parquet"))
+    if not files:
+        raise FileNotFoundError(f"No data/*/*.parquet under {dataset_root}")
+    cols = ["index", "episode_index", "frame_index", "task_index"]
+    parts = [pq.read_table(f, columns=cols) for f in files]
+    index = np.concatenate([t["index"].to_numpy() for t in parts]).astype(np.int64)
+    episode = np.concatenate([t["episode_index"].to_numpy() for t in parts]).astype(np.int64)
+    frame = np.concatenate([t["frame_index"].to_numpy() for t in parts]).astype(np.int64)
+    task = np.concatenate([t["task_index"].to_numpy() for t in parts]).astype(np.int64)
+    order = np.lexsort((frame, episode))
+    index, episode, task = index[order], episode[order], task[order]
+
+    table = np.full(int(index.max()) + 1, -1, dtype=np.int64)
+    n = len(index)
+    # A new run starts where the episode or the task changes; each run's next start is the following run's
+    # first frame when that run belongs to the same episode.
+    run_start = np.flatnonzero(np.r_[True, (episode[1:] != episode[:-1]) | (task[1:] != task[:-1])])
+    run_end = np.r_[run_start[1:], n]
+    for a, b in zip(run_start, run_end, strict=True):
+        if b < n and episode[b] == episode[a]:
+            table[index[a:b]] = index[b]
+    return table
+
+
+@dataclass
+@ProcessorStepRegistry.register(name="multi_task_dit_subtask_boundary_hold")
+class SubtaskBoundaryHoldStep(ProcessorStep):
+    """Training only: hold the active task's last action for the chunk steps that fall in the next task.
+
+    A sample is conditioned on the task (here: subtask) of its current frame ``t``, but its action chunk
+    can run into the next subtask. Those steps are replaced with the current subtask's last action, so a
+    policy commanded with one subtask learns to stop when it is done instead of flowing into the next.
+    Runs on absolute, unnormalized actions (before the normalizer).
+
+    The DiT action window starts ``n_obs_steps - 1`` frames before ``t`` (``action_delta_indices``), so
+    chunk step ``k`` is frame ``t - (n_obs_steps - 1) + k``. Boundaries come from a per-frame table built
+    from the dataset's ``task_index`` column; :meth:`bind_dataset` loads it once the trainer has the
+    dataset. Unbound, disabled, or without an action chunk (inference), the step does nothing.
+    """
+
+    enabled: bool = False
+    n_obs_steps: int = 1
+    _next_start: np.ndarray | None = field(default=None, init=False, repr=False)
+
+    def bind_dataset(self, dataset_root: str | Path) -> None:
+        self._next_start = next_task_start_table(dataset_root)
+        held = int((self._next_start >= 0).sum())
+        logging.info(f"Subtask boundary hold bound to {dataset_root}: {held} frames have a next subtask")
+
+    def get_config(self) -> dict[str, Any]:
+        return {"enabled": self.enabled, "n_obs_steps": self.n_obs_steps}
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        if not self.enabled:
+            return transition
+        action = transition.get(TransitionKey.ACTION)
+        if not isinstance(action, torch.Tensor) or action.ndim != 3:
+            return transition
+        if self._next_start is None:
+            raise RuntimeError(
+                "hold_after_subtask_end is on but the step was never bound to a dataset; "
+                "the trainer must call bind_dataset() before training."
+            )
+        complementary = transition.get(TransitionKey.COMPLEMENTARY_DATA) or {}
+        index = complementary.get("index")
+        if index is None:
+            raise ValueError("SubtaskBoundaryHoldStep needs each sample's global frame `index`.")
+        index = torch.as_tensor(index).reshape(-1).cpu().numpy().astype(np.int64)
+        if len(index) != action.shape[0]:
+            raise ValueError(f"batch size mismatch: action {action.shape[0]}, index {len(index)}")
+
+        horizon = action.shape[1]
+        window_start = index - (self.n_obs_steps - 1)
+        in_range = (index >= 0) & (index < len(self._next_start))
+        next_start = np.where(in_range, self._next_start[np.clip(index, 0, len(self._next_start) - 1)], -1)
+        # Chunk steps 0..keep-1 are frames of the current subtask (or earlier); step `keep` is the next one's first.
+        keep = next_start - window_start
+        rows = np.flatnonzero((next_start >= 0) & (keep < horizon))
+        if len(rows) == 0:
+            return transition
+        new_action = action.clone()
+        for b in rows:
+            new_action[b, keep[b] :] = new_action[b, keep[b] - 1]
+        new_transition = transition.copy()
+        new_transition[TransitionKey.ACTION] = new_action
+        return new_transition
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        return features
+
+
 def make_multi_task_dit_pre_post_processors(
     config: MultiTaskDiTConfig,
     dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
@@ -127,6 +233,8 @@ def make_multi_task_dit_pre_post_processors(
     input_steps = [
         steps.rename_observations,
         steps.add_batch_dim,
+        # Must see absolute, unnormalized actions, so it runs before the normalizer.
+        SubtaskBoundaryHoldStep(enabled=config.hold_after_subtask_end, n_obs_steps=config.n_obs_steps),
         DedupTaskTokenizerProcessorStep(
             tokenizer_name=config.text_encoder_name,
             padding=config.tokenizer_padding,

@@ -113,6 +113,10 @@ class MultiTaskDiTConfig(PreTrainedConfig):
 
     # Auto-calculated
     drop_n_last_frames: int | None = None
+    # Training only: in each action chunk, replace the steps that fall in the NEXT task (subtask) of the
+    # episode with the current task's last action, so a policy commanded with one subtask learns to stop
+    # when it is done. Boundaries are read from the dataset's per-frame `task_index`. No-op at inference.
+    hold_after_subtask_end: bool = False
 
     def __post_init__(self):
         super().__post_init__()

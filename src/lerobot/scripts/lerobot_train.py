@@ -714,6 +714,12 @@ def train(cfg: TrainPipelineConfig) -> None:
             **processor_kwargs,
         )
 
+    # Training-only steps that need the dataset itself (not just its stats) are bound here, after the
+    # processors exist, so the same code path serves fresh runs and resumes from saved processors.
+    for step in getattr(preprocessor, "steps", []):
+        if callable(getattr(step, "bind_dataset", None)) and getattr(step, "enabled", False):
+            step.bind_dataset(dataset.meta.root)
+
     image_augmentation = _make_image_augmentation(cfg, dataset, device, accelerator.process_index)
     if image_augmentation is not None and is_main_process():
         logging.info(f"Image transforms run on {device} for {image_augmentation.image_keys}")
