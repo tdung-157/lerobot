@@ -36,6 +36,22 @@ aborted before the robot moves, and the error lists the valid prompts. The polic
 subtask's last pose once it is done (`hold_after_subtask_end`), so give the next subtask when it stops. A
 trained hold is not a safety stop: keep a hand on Stop for the first rollouts.
 
+## Sequence mode: you decide when the next subtask starts
+
+`stack_dit.sh` starts the dashboard with `--subtasks <dataset root>` (default `../data/gen_astri_serv_data`,
+set `DATASET`), which lists `meta/subtasks.json` under **Sequence · dataset subtasks**. Each subtask runs as its
+own attempt, with its own recording and Pass/Fail, and the sequence keeps them together in Review.
+
+- Pick the first subtask (any of them) and **Start sequence**.
+- While it runs: **Pass · start next subtask** scores it and starts the next one right away from the pose it
+  ended in. Pass, Fail or Abort alone end it and pause the sequence.
+- Paused: the robot holds its pose. The form already points at the next subtask; pick another to retry or
+  skip, then **Start subtask** when you are ready. **End sequence** closes it (so does a Task/Subtask attempt).
+- A time-out also pauses the sequence. After the last subtask the sequence is complete.
+
+The dashboard change is in `custom_astribot/eval_web` of the checkout `EVAL_ROOT` points to, so it works with
+the FineART server as well (start its dashboard with `--subtasks`).
+
 ## Observation history
 
 The DiT conditions on frames t-1 and t, one 30 Hz frame apart. The server's metadata asks the OpenPI client

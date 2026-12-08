@@ -12,6 +12,14 @@ EVAL="$(realpath "${EVAL_ROOT:-$ROOT/../lerobot}")"      # checkout holding cust
 OPENPI="$(realpath "${OPENPI_ROOT:-$ROOT/../openpi}")"; RL="$(realpath "${OPENPI_RL_ROOT:-$ROOT/../openpi-rl}")"
 MODEL="${MODEL:-$ROOT/../models/astri_serve_gendata_0812}"
 ROBOT_CONFIG="${ROBOT_CONFIG:-$EVAL/outputs/astribot-bringup/robot.yaml}"
+# The dashboard's Sequence mode lists the dataset's subtasks (meta/subtasks.json) in this order.
+DATASET="${DATASET:-$ROOT/../data/gen_astri_serv_data}"
+WEB_ARGS=(--policy-name "Multitask DiT")
+if [[ -f "$DATASET/meta/subtasks.json" ]]; then
+    WEB_ARGS+=(--subtasks "$(realpath "$DATASET")")
+else
+    echo "No $DATASET/meta/subtasks.json: the dashboard runs without Sequence mode (set DATASET)." >&2
+fi
 export PYTHONPATH="$RL:$OPENPI/packages/openpi-client/src"
 unit() { # name, working dir, extra systemd-run args..., -- command...
     local name="$1" dir="$2"; shift 2
@@ -28,7 +36,7 @@ mock)
     unit dit-mock-client "$EVAL" -E "PYTHONPATH=$PYTHONPATH" -- "$OPENPI/.venv/bin/python" -m rl.robot_client \
         --config custom_astribot/eval_web/robot.yaml --run-dir "$EVAL/outputs/astribot-dit-mock-eval"
     unit dit-mock-web "$EVAL" -E "PATH=$PATH" -- uv run --no-sync python -m custom_astribot.eval_web \
-        --run-dir "$EVAL/outputs/astribot-dit-mock-eval" --port 8081 ;;
+        --run-dir "$EVAL/outputs/astribot-dit-mock-eval" --port 8081 "${WEB_ARGS[@]}" ;;
 robot)
     # shellcheck disable=SC2016
     unit dit-robot-client "$EVAL" -E "RL_PATH=$PYTHONPATH" -E "CFG=$ROBOT_CONFIG" -- /bin/bash -c '
@@ -39,7 +47,7 @@ robot)
         exec /usr/bin/python3 -m rl.robot_client --backend ros2_astribot --config "$CFG" \
             --run-dir "$PWD/outputs/astribot-dit-eval"'
     unit dit-web "$EVAL" -E "PATH=$PATH" -- uv run --no-sync python -m custom_astribot.eval_web \
-        --run-dir "$EVAL/outputs/astribot-dit-eval" --robot-url http://127.0.0.1:8021 ;;
+        --run-dir "$EVAL/outputs/astribot-dit-eval" --robot-url http://127.0.0.1:8021 "${WEB_ARGS[@]}" ;;
 stop)
     # Client first: on exit it tells the robot to hold its current position.
     for u in dit-robot-client dit-mock-client dit-web dit-mock-web dit-server; do
