@@ -60,6 +60,24 @@ holds during inference do not count as time, as in the dataset. At an attempt's 
 repeats the current one, which is how LeRobot pads an episode start. A client without history support can
 send single frames; they fill both slots. On held-out frames this changes the arm error by at most 0.002 rad.
 
+## Retiming: slower instead of rejected
+
+The OpenPI robot client rejects a command (and aborts the attempt) when an arm target is more than 0.15 rad from
+the measured joints or more than 0.05 rad from the previous target. From the real robot's Home pose the model's
+first target is about 0.2 rad away: Home sits at the edge of the simulated start poses, and the model reads the
+pose mostly from the images. The training actions themselves also step up to 0.06 rad per tick.
+
+So the server retimes every chunk: the measured pose followed by the 24 targets is one joint-space path, and any
+segment where an arm joint moves more than `--max-step-rad` (default 0.03) per 30 Hz tick is split into equal
+smaller steps. The robot passes through every target in order, on the same joint path (so the same end-effector
+path), just slower there; other segments keep their timing. A slowed chunk returns up to `--max-chunk-ticks`
+(default 72, 2.4 s) targets, and the server advertises that as `exec_horizon`. The server log says, per request,
+how far the first target was from the measured pose and how much was slowed. `--max-step-rad 0` turns it off.
+
+Checked with the robot client's own `JointCommandGuard` on a real observation from Home: the raw chunks are
+rejected at the first tick for all six prompts (0.19-0.21 rad), the retimed ones (24 -> 30 ticks) pass every tick,
+also with the arm lagging 4 ticks behind its commands. On held-out simulation frames at most one tick is added.
+
 ## Setup (one PC with the GPU, the bridge and the dashboard)
 
 Checkouts side by side under one folder: this branch (`feat/multi-task-dit-subtask-hold`), the checkout with

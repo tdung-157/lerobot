@@ -8,6 +8,12 @@ Drop-in for `serve_fineart.py`: same robot client, dashboard, cameras and state.
   asks the OpenPI client for that history in its metadata (2 frames, stride 1, on the executed-tick
   clock, so inference pauses don't count). A single frame is also accepted and then fills both slots,
   as LeRobot pads at an episode start.
+- Retiming. The robot client rejects any arm target more than 0.15 rad from the measured joints, or more
+  than 0.05 rad from the previous target. The measured pose followed by the chunk is one joint-space path;
+  every segment that moves an arm joint more than `--max-step-rad` in one 30 Hz tick is split into equal
+  smaller steps. The robot passes through the same joint positions (so the same end-effector path), only
+  slower; segments within the limit keep their timing. A slowed chunk can return up to
+  `--max-chunk-ticks` targets; anything past that is dropped and re-planned from the next observation.
 """
 
 from __future__ import annotations
@@ -39,6 +45,25 @@ SUBTASKS = (
     "right hand: take the filled cup off the table",
 )
 N_OBS = 2
+ARM = slice(0, 14)  # the guarded joints; grippers (14, 15) are interpolated along without limiting the speed
+
+
+def retime(start: np.ndarray, actions: np.ndarray, max_step: float, max_ticks: int) -> tuple[np.ndarray, int]:
+    """Slow the path start -> actions[0] -> ... so no arm joint moves more than `max_step` per tick.
+
+    Returns the retimed targets (at most `max_ticks`, ending on the path) and how many segments were split.
+    Each segment of length d becomes ceil(d / max_step) equal steps along the same straight joint-space line.
+    """
+    points = np.vstack([start[None], actions]).astype(np.float64)
+    deltas = np.abs(np.diff(points[:, ARM], axis=0)).max(axis=1)
+    ticks = np.maximum(1, np.ceil(deltas / max_step - 1e-9).astype(int))
+    out = []
+    for i, n in enumerate(ticks):
+        for k in range(1, n + 1):
+            out.append(points[i] + (points[i + 1] - points[i]) * (k / n))
+            if len(out) == max_ticks:
+                return np.asarray(out, dtype=np.float32), int((ticks > 1).sum())
+    return np.asarray(out, dtype=np.float32), int((ticks > 1).sum())
 
 
 def checkpoint_dir(path: Path) -> Path:
@@ -153,11 +178,20 @@ class DiTRunner:
 class AstribotPolicy:
     """Adapt OpenPI observations to the DiT, or to a mock hold policy."""
 
-    def __init__(self, runner: DiTRunner | None, version: str, horizon: int) -> None:
-        """Bind a loaded policy (None for the mock) and the action horizon advertised to the robot."""
+    def __init__(
+        self,
+        runner: DiTRunner | None,
+        version: str,
+        horizon: int,
+        max_step: float | None = 0.03,
+        max_ticks: int = 72,
+    ) -> None:
+        """Bind a loaded policy (None for the mock), the policy steps per request and the retiming limits."""
         self.runner = runner
         self.version = version
         self.horizon = horizon
+        self.max_step = max_step  # None disables retiming
+        self.max_ticks = max_ticks
 
     def infer(self, obs: dict[str, Any]) -> dict[str, Any]:
         """Return absolute joint targets for one (history of) observation(s)."""
@@ -182,14 +216,28 @@ class AstribotPolicy:
         ]
         start = time.perf_counter()
         actions = self.runner.predict(history, subtask)[: self.horizon]
+        policy_ms = (time.perf_counter() - start) * 1000
+        current = states[-1]
+        first_jump = float(np.abs(actions[0, ARM] - current[ARM]).max())
+        slowed = 0
+        if self.max_step is not None:
+            actions, slowed = retime(current, actions, self.max_step, self.max_ticks)
         logging.info(
-            "Subtask %r, %d obs frame(s), returned %d targets in %.0f ms",
+            "Subtask %r, %d obs frame(s), %.0f ms; first target %.3f rad from measured; %s",
             subtask,
             n,
-            len(actions),
-            (time.perf_counter() - start) * 1000,
+            policy_ms,
+            first_jump,
+            f"slowed {slowed} segment(s): {self.horizon} -> {len(actions)} ticks"
+            if slowed
+            else f"{len(actions)} ticks, not slowed",
         )
-        return {"actions": actions, "policy_version": self.version, "subtask": subtask}
+        return {
+            "actions": actions,
+            "policy_version": self.version,
+            "subtask": subtask,
+            "slowed_segments": slowed,
+        }
 
 
 def main() -> None:
@@ -209,11 +257,26 @@ def main() -> None:
     parser.add_argument(
         "--num-inference-steps", type=int, help="DDPM denoising steps (default: the 100 it was trained with)"
     )
+    parser.add_argument(
+        "--max-step-rad",
+        type=float,
+        default=0.03,
+        help="Largest arm-joint move per 30 Hz tick; faster parts of a chunk are slowed along the same path "
+        "(the robot client rejects > 0.05 rad jumps and > 0.15 rad from measured). 0 disables retiming",
+    )
+    parser.add_argument(
+        "--max-chunk-ticks", type=int, default=72, help="Most targets a slowed chunk returns (72 = 2.4 s)"
+    )
     parser.add_argument("--smoke", action="store_true", help="Check synthetic observations and exit")
     parser.add_argument("--prompt", default="0", help="Subtask used with --smoke (caption or index)")
     args = parser.parse_args()
     if not args.smoke and args.openpi_root is None:
         parser.error("--openpi-root is required to serve websockets")
+    if args.max_step_rad < 0 or args.max_chunk_ticks < args.exec_horizon:
+        parser.error("--max-step-rad must be >= 0 and --max-chunk-ticks >= --exec-horizon")
+    max_step = args.max_step_rad or None
+    # The client keeps at most `exec_horizon` targets of a response, so advertise the longest slowed chunk.
+    served_horizon = args.max_chunk_ticks if max_step else args.exec_horizon
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     runner = None
@@ -225,7 +288,7 @@ def main() -> None:
         if not 1 <= args.exec_horizon <= runner.config.n_action_steps:
             parser.error(f"--exec-horizon must be between 1 and {runner.config.n_action_steps}")
         version = "/".join(path.parts[-2:])
-    policy = AstribotPolicy(runner, version, args.exec_horizon)
+    policy = AstribotPolicy(runner, version, args.exec_horizon, max_step, args.max_chunk_ticks)
     logging.info("Prompts: %s", "; ".join(f"{i}: {s}" for i, s in enumerate(SUBTASKS)))
 
     if args.smoke:
@@ -242,9 +305,13 @@ def main() -> None:
                 response = policy.infer({**obs, "prompt": f"/subtask {args.prompt}"})
                 seconds = time.perf_counter() - start
             actions = response.pop("actions")
-            if actions.shape != (args.exec_horizon, 16) or not np.isfinite(actions).all():
+            if (
+                not args.exec_horizon <= len(actions) <= served_horizon
+                or actions.shape[1:] != (16,)
+                or not np.isfinite(actions).all()
+            ):
                 raise RuntimeError(
-                    f"Expected finite actions of shape {(args.exec_horizon, 16)}, got {actions.shape}."
+                    f"Expected {args.exec_horizon}-{served_horizon} finite 16-D targets, got {actions.shape}."
                 )
             results.append(
                 {"input": label, **response, "shape": list(actions.shape), "seconds": round(seconds, 3)}
@@ -258,7 +325,7 @@ def main() -> None:
 
     metadata = {
         "policy_version": version,
-        "exec_horizon": args.exec_horizon,
+        "exec_horizon": served_horizon,
         # The OpenPI RL client then sends [t-1, t] clips and states on the executed-tick clock.
         "memory": {"num_frames": N_OBS, "stride": 1, "proprio": True},
         "history_clock": "ticks",
